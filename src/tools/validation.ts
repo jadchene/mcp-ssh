@@ -38,7 +38,8 @@ function formatErrors(errors: ErrorObject[] | null | undefined, schema: object):
     .join('; ');
 }
 
-export function validateToolArguments(name: string, args: unknown): void {
+/** 校验原始请求，并将批次中的字符串展开为后续审批和执行共用的工具调用。 */
+export function parseToolArguments(name: string, args: unknown): Record<string, any> {
   const validator = validators.get(name);
   if (!validator) {
     throw new Error(`Unknown tool: ${name}`);
@@ -66,8 +67,9 @@ export function validateToolArguments(name: string, args: unknown): void {
   }
 
   if (name === 'execute_batch') {
-    const commands = (value as { commands: Array<{ name: string; arguments: unknown }> }).commands;
-    for (const [index, command] of commands.entries()) {
+    const batch = value as { sessionId: string; commands: Array<string | { name: string; arguments: Record<string, unknown> }> };
+    const commands = batch.commands.map((item, index) => {
+      const command = typeof item === 'string' ? { name: 'execute_command', arguments: { command: item } } : item;
       if (command.name === 'execute_batch') {
         throw new Error(`Invalid arguments for 'execute_batch': nested batches are not supported (commands/${index}).`);
       }
@@ -75,15 +77,18 @@ export function validateToolArguments(name: string, args: unknown): void {
         throw new Error(`commands/${index}: tool '${command.name}' is not supported in a batch.`);
       }
       try {
-        const child = command.arguments as Record<string, unknown>;
+        const child = command.arguments;
         if ('sessionId' in child || 'serverAlias' in child) throw new Error('Batch child must inherit the parent sessionId; target overrides are forbidden.');
-        validateToolArguments(command.name, {
+        parseToolArguments(command.name, {
           ...child,
-          sessionId: (value as { sessionId: string }).sessionId
+          sessionId: batch.sessionId
         });
       } catch (error) {
         throw new Error(`commands/${index}: ${error instanceof Error ? error.message : 'Invalid tool arguments'}`);
       }
-    }
+      return command;
+    });
+    return { ...batch, commands };
   }
+  return value as Record<string, any>;
 }

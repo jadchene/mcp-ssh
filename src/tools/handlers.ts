@@ -3,7 +3,7 @@ import { ConfigManager, ServerConfig } from '../config.js';
 import { SessionPool } from '../sessions.js';
 import { SessionError } from '../session-error.js';
 import type { SSHConnection } from '../ssh.js';
-import { validateToolArguments } from './validation.js';
+import { parseToolArguments } from './validation.js';
 import { toolDefinitions } from './definitions.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,6 +94,35 @@ const DEFAULT_BLACKLIST = [
   /reboot/i
 ];
 
+// 自由命令可包含管道；结构化参数另行限制单个竖线。
+const FORBIDDEN_SHELL_CONTROL = /&&|\|\||[;`<>\r\n]|\$\(/;
+const RM_COMMAND = /(?:^|[\s'"()|])(?:command\s+|sudo\s+)?rm(?:[\s|]|$)/i;
+
+/** 仅在内置删除检查中忽略 grep 的引号参数；其他命令的参数可能包含待执行的脚本。 */
+function invokesRm(command: string): boolean {
+  if (!RM_COMMAND.test(command)) return false;
+  const words = /[ \t]+|\||(?:\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[^ \t|'"\\])+/gy;
+  let atCommandStart = true;
+  let grep = false;
+  let position = 0;
+  const inspected = [];
+  while (position < command.length) {
+    const match = words.exec(command);
+    if (!match) return true;
+    position = words.lastIndex;
+    const word = match[0];
+    if (word === '|') {
+      atCommandStart = true;
+      grep = false;
+    } else if (!/^[ \t]/.test(word) && atCommandStart) {
+      grep = word === 'grep';
+      atCommandStart = false;
+    }
+    inspected.push(grep && /^(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*")$/.test(word) ? "''" : word);
+  }
+  return RM_COMMAND.test(inspected.join(''));
+}
+
 interface OperationConfirmationPreview {
   tool: string;
   /** 实际工具参数，供自动审批审阅。 */
@@ -158,13 +187,11 @@ export class ToolHandlers {
     return `'${String(value).replace(/'/g, `'\"'\"'`)}'`;
   }
 
-  /**
-   * execute_command is intentionally limited to one command segment. Chaining,
-   * pipes, subshells, redirection, and multiline payloads must use safer tools
-   * or execute_batch instead.
-   */
+  /** 普通模式下允许一条前台管道，多个独立步骤通过批次执行。 */
   private validateSingleCommand(command: string) {
-    this.ensureNoShellControl(command, 'execute_command only supports a single command without shell chaining, pipes, redirection, subshells, or multiline input.');
+    if (FORBIDDEN_SHELL_CONTROL.test(command)) {
+      throw new Error('Expected a single command or pipeline without chaining, redirection, substitution, or newlines. Use execute_batch for independent steps.');
+    }
   }
 
   /**
@@ -172,7 +199,9 @@ export class ToolHandlers {
    * never introduce shell control syntax.
    */
   private validateShellFragment(value: string, fieldName: string) {
-    this.ensureNoShellControl(value, `${fieldName} contains forbidden shell control characters.`);
+    if (value.includes('|') || FORBIDDEN_SHELL_CONTROL.test(value)) {
+      throw new Error(`${fieldName} contains forbidden shell control characters.`);
+    }
   }
 
   /**
@@ -208,15 +237,6 @@ export class ToolHandlers {
     return Buffer.from(value).toString('base64');
   }
 
-  private ensureNoShellControl(value: string, errorMessage: string) {
-    const forbiddenOperators = [/&&/, /\|\|/, /;/, /\|/, /\$\(/, /`/, />/, /</, /\r|\n/];
-    for (const pattern of forbiddenOperators) {
-      if (pattern.test(value)) {
-        throw new Error(errorMessage);
-      }
-    }
-  }
-
   private checkBlacklist(command: string, inspectQuotedPayloads = false) {
     const userBlacklist = this.compileUserPatterns(this.configManager.getGlobalBlacklist());
     const normalizedCommand = inspectQuotedPayloads ? command : this.stripQuotedLiterals(command);
@@ -224,7 +244,7 @@ export class ToolHandlers {
     // Free-form execution must use rm_safe for deletion. Blocking the rm
     // executable itself avoids flag spelling/order and interpreter-wrapper
     // bypasses such as `rm --recursive --force /` or `sh -c 'rm -rf /'`.
-    if (inspectQuotedPayloads && /(?:^|[\s'"()])(?:command\s+|sudo\s+)?rm(?:\s|$)/i.test(command)) {
+    if (inspectQuotedPayloads && invokesRm(command)) {
       throw new Error(`Security Violation: execute_command cannot invoke rm; use rm_safe.`);
     }
 
@@ -622,6 +642,7 @@ export class ToolHandlers {
     name: string,
     serverAlias: string,
     params: any,
+    requestArguments: Record<string, unknown>,
     srv: ServerConfig,
     clientInfo?: unknown,
     currentDirectory?: string
@@ -635,7 +656,7 @@ export class ToolHandlers {
         : 'This operation changes state but no destructive pattern was detected.';
     return {
       tool: name,
-      arguments: structuredClone(params),
+      arguments: structuredClone(requestArguments),
       codexAutoReview: srv.codexAutoReview === true,
       clientInfo,
       server: serverAlias,
@@ -656,8 +677,8 @@ export class ToolHandlers {
     };
   }
 
-  public async handleTool(name: string, args: any, clientInfo?: unknown): Promise<any> {
-    validateToolArguments(name, args);
+  public async handleTool(name: string, requestArguments: any, clientInfo?: unknown): Promise<any> {
+    const args = parseToolArguments(name, requestArguments);
 
     if (name === 'list_servers') {
       const servers = this.configManager.getAllServers();
@@ -706,7 +727,7 @@ export class ToolHandlers {
 
     if (isWriteAction) {
       const currentDirectory = await this.sessions.inspectDirectory(sessionId);
-      const preview = this.buildConfirmationPreview(name, serverAlias, { sessionId, ...params }, srv, clientInfo, currentDirectory);
+      const preview = this.buildConfirmationPreview(name, serverAlias, args, requestArguments, srv, clientInfo, currentDirectory);
       let interactiveDecision: 'yes' | 'no' | 'unavailable' = 'unavailable';
       if (this.interactiveConfirmation) {
         try {

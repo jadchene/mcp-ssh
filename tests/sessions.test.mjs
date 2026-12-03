@@ -68,9 +68,10 @@ test('one real SSH and shell preserve state across tools and batches, with SFTP 
   await call('execute_command', { command: '. ../state.sh' });
   assert.equal(await call('execute_command', { command: 'printf "%s" "$MCP_LOCAL_VALUE"' }), 'local');
   assert.equal(await call('execute_command', { command: 'mcp_test_fn' }), 'function-result');
+  assert.equal((await call('execute_command', { command: 'mcp_test_fn | cut -d- -f2' })).trimEnd(), 'result');
   assert.match(await call('execute_command', { command: 'umask' }), /0077/);
   await call('execute_batch', { commands: [
-    { name: 'execute_command', arguments: { command: 'export MCP_SESSION_VALUE=second' } },
+    'export MCP_SESSION_VALUE=second',
     { name: 'cd', arguments: { path: '..' } }
   ] });
   assert.match(await call('env'), /MCP_SESSION_VALUE=second/);

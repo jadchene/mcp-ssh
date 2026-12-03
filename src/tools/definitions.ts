@@ -13,6 +13,7 @@ function baseParams(properties: any = {}, required: string[] = [], target = 'ses
 }
 
 const grepParam = { grep: { type: 'string', description: 'Output regex filter; not a shell command.' } };
+const shellCommand = { type: 'string', pattern: '\\S' };
 const cwdParam = { cwd: { type: 'string', minLength: 1, maxLength: 4096, description: 'Change the session directory before execution; persists for later calls. Accepts a path or configured alias.' } };
 
 export const toolDefinitions: Tool[] = [
@@ -98,20 +99,25 @@ export const toolDefinitions: Tool[] = [
   // --- Batch (Core) ---
   {
     name: 'execute_batch',
-    description: 'Run command tools sequentially in the existing persistent shell. State is shared with calls before and after the batch. Children inherit sessionId; management and transfers are excluded.',
+    description: 'Run steps in order in the existing persistent shell. Use a string for a shell command or {name, arguments} for a command tool. Steps share shell state and return separate outputs. Session management and transfers are excluded.',
     inputSchema: baseParams({
       commands: {
         type: 'array',
         minItems: 1,
         maxItems: 100,
         items: {
-          type: 'object',
-          properties: {
-            name: { type: 'string' },
-            arguments: { type: 'object' }
-          },
-          additionalProperties: false,
-          required: ['name', 'arguments']
+          anyOf: [
+            { ...shellCommand, description: 'One execute_command call, with the same restrictions and approval.' },
+            {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                arguments: { type: 'object' }
+              },
+              additionalProperties: false,
+              required: ['name', 'arguments']
+            }
+          ]
         }
       },
       ...cwdParam
@@ -121,9 +127,9 @@ export const toolDefinitions: Tool[] = [
   // --- Shell & Basic (Requirements) ---
   {
     name: 'execute_command',
-    description: 'Run a non-interactive foreground command in the persistent shell, inheriting prior directory, variables, and functions. No implicit connections or shell resets.',
+    description: 'Run one non-interactive foreground command or pipeline. Use execute_batch for independent steps.',
     inputSchema: baseParams({
-      command: { type: 'string' },
+      command: { ...shellCommand, description: 'Blacklist and whitelist patterns match against the entire command string.' },
       ...cwdParam
     }, ['command'])
   },

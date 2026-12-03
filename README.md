@@ -121,7 +121,13 @@ Writes require interactive client approval; `codexAutoReview: true` allows compa
 2. Call tools sequentially with the returned `sessionId`; directory, variables, and functions persist across calls.
 3. Call `disconnect(sessionId)` when finished.
 
-Use a POSIX-compatible shell. Free-form commands allow one shell segment; use `execute_batch` for multiple steps. Commands must run in the foreground without interactive input. Relative remote paths use the current shell directory.
+Use a POSIX-compatible shell. In normal mode, pass one foreground command or pipeline without interactive input. Blacklist and whitelist regexes are tested against the entire command string, including pipes. Use `execute_batch` for independent steps. Relative remote paths use the current shell directory.
+
+In `execute_batch.commands`, pass shell commands as strings and named tools as objects. You can mix both in execution order. Each string follows the approval rules for `execute_command`.
+
+```json
+{"sessionId":"<sessionId>","commands":["ls -l /var/log",{"name":"uptime","arguments":{}}]}
+```
 
 A session does not support concurrent operations. Reconnect after idle expiry or connection loss. Running operations do not expire from idleness; check results before retrying a timed-out or interrupted operation.
 

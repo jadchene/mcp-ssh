@@ -121,7 +121,13 @@ claude mcp add ssh -- mcp-ssh-service --config /path/to/config.json
 2. 使用返回的 `sessionId` 顺序调用工具，目录、变量和函数跨调用保持。
 3. 完成后调用 `disconnect(sessionId)`。
 
-远程 Shell 须兼容 POSIX。自由命令只允许单个 Shell 片段，多步骤使用 `execute_batch`；命令需无需交互输入并在前台完成。相对远程路径以当前 Shell 目录为基准。
+远程 Shell 须兼容 POSIX。普通模式每次接受一条无需交互的前台命令或管道。黑白名单正则匹配包含管道符的整条命令文本。多个独立步骤使用 `execute_batch`。相对远程路径以当前 Shell 目录为基准。
+
+`execute_batch.commands` 中，Shell 命令可以直接写成字符串，指定工具用对象表示。两种写法可按执行顺序混排，字符串沿用 `execute_command` 的审批规则。
+
+```json
+{"sessionId":"<sessionId>","commands":["ls -l /var/log",{"name":"uptime","arguments":{}}]}
+```
 
 同一会话不支持并发；空闲过期或断线后需重新 `connect`。执行中的操作不会因空闲过期而中断；超时或断线后，先核实结果再重试。
 

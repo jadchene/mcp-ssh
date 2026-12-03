@@ -153,6 +153,31 @@ test('execute_command should reject chained shell segments', async () => {
   );
 });
 
+test('both shell command forms apply regexes to the pipeline as submitted', async () => {
+  const command = 'docker ps|grep 111';
+  const exact = '^docker ps\\|grep 111$';
+  for (const [name, args] of [
+    ['execute_command', { command }],
+    ['execute_batch', { commands: [command] }]
+  ]) {
+    const call = (config) => new ToolHandlers(createConfigManager(config))
+      .handleTool(name, { sessionId: 'test-session', ...args });
+    await assert.rejects(call({ whitelist: ['^docker ps$', '^grep 111$'] }), /requires interactive elicitation/);
+    await assert.rejects(call({ whitelist: [exact], blacklist: [exact] }), /Prohibited pattern/);
+    const executed = [];
+    await withMockedSsh({
+      async executeCommand(_connection, text) {
+        executed.push(text);
+        return { stdout: '111', stderr: '', code: 0 };
+      }
+    }, async () => {
+      await call({ whitelist: [exact] });
+      await call({ whitelist: ['^docker ps'] });
+    });
+    assert.deepEqual(executed, [command, command]);
+  }
+});
+
 test('blacklist should still reject a command even when whitelist also matches', async () => {
   const handlers = new ToolHandlers(
     createConfigManager({ whitelist: ['.*'] })
@@ -180,10 +205,7 @@ test('execute_batch should still require confirmation when any high-risk sub-com
         name: 'execute_command',
         arguments: { command: 'docker ps' }
       },
-      {
-        name: 'execute_command',
-        arguments: { command: 'systemctl restart nginx' }
-      }
+      'systemctl restart nginx'
     ]
   }), /requires interactive elicitation/);
 });
@@ -378,6 +400,14 @@ for (const clientName of ['confirmation-test', 'codex-mcp-client']) {
         }
         expectedClientName = clientName;
         assert.notEqual((await client.callTool({ name: expectedTool, arguments: expectedArguments })).isError, true);
+        expectedTool = 'execute_batch';
+        expectedArguments = { sessionId: 'test-session', commands: [expectedCommand, expectedCommand] };
+        const beforeConfirmation = confirmationCalls;
+        const beforeExecution = executions;
+        const batchResult = await client.callTool({ name: expectedTool, arguments: expectedArguments });
+        assert.notEqual(batchResult.isError, true);
+        assert.equal(confirmationCalls - beforeConfirmation, 1);
+        assert.equal(executions - beforeExecution, 2);
       });
     });
   }
@@ -1517,6 +1547,57 @@ test('read-only server should reject execute_batch even when write sub-commands 
       }),
     /read-only/
   );
+});
+
+test('batch strings follow read-only and command restrictions before any step runs', async () => {
+  const args = { sessionId: 'test-session', commands: [{ name: 'pwd', arguments: {} }, 'hostname'] };
+  const readOnly = new ToolHandlers(createConfigManager({ readOnly: true, whitelist: ['^hostname$'] }));
+  await assert.rejects(() => readOnly.handleTool('execute_batch', args), /read-only/);
+  const handlers = new ToolHandlers(createConfigManager({ blacklist: ['^hostname$'] }));
+  await assert.rejects(() => handlers.handleTool('execute_batch', args), /Prohibited pattern/);
+  await assert.rejects(() => handlers.handleTool('execute_batch', {
+    ...args, commands: ['pwd', 'echo first; echo second']
+  }), /single command/);
+});
+
+test('blank commands fail before batch approval or execution and identify the step', async () => {
+  const confirm = () => assert.fail('Unexpected confirmation');
+  const handlers = new ToolHandlers(createConfigManager(), confirm);
+  const target = { sessionId: 'test-session' };
+  await withMockedSsh({ executeCommand: () => assert.fail('Unexpected SSH execution') }, async () => {
+    for (const command of ['', '  \t']) {
+      await assert.rejects(handlers.handleTool('execute_command', { ...target, command }), /\/command:/);
+      for (const item of [command, { name: 'execute_command', arguments: { command } }]) {
+        await assert.rejects(handlers.handleTool('execute_batch', {
+          ...target, commands: ['pwd', item]
+        }), /commands\/1/);
+      }
+    }
+  });
+});
+
+test('grep patterns are data for the rm guard and stay visible to configured regexes', async () => {
+  const command = "git log --oneline | grep -E 'add|rm|update'";
+  const args = { sessionId: 'test-session', command };
+  const exact = "^git log --oneline \\| grep -E 'add\\|rm\\|update'$";
+  const allowed = new ToolHandlers(createConfigManager({ whitelist: [exact] }));
+  const denied = new ToolHandlers(createConfigManager({ whitelist: [exact], blacklist: [exact] }));
+  const executed = [];
+  await withMockedSsh({
+    async executeCommand(_connection, text) {
+      executed.push(text);
+      return { stdout: 'match', stderr: '', code: 0 };
+    }
+  }, async () => {
+    await assert.rejects(denied.handleTool('execute_command', args), /Prohibited pattern/);
+    await assert.rejects(allowed.handleTool('execute_command', {
+      ...args, command: command + '|rm'
+    }), /use rm_safe/);
+    const batch = await allowed.handleTool('execute_batch', { sessionId: args.sessionId, commands: [command] });
+    assert.match(batch, /match/);
+    assert.equal(await allowed.handleTool('execute_command', args), 'match');
+  });
+  assert.deepEqual(executed, [command, command]);
 });
 
 test('runtime schema should reject numeric command injection before SSH execution', async () => {
